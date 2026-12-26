@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deckrail"
+description = "A Slack-style sidebar for running many Claude Code sessions in one terminal window"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Paul Wang" }]
+keywords = ["claude-code", "tmux", "tui", "terminal"]
+classifiers = ["Environment :: Console :: Curses", "Operating System :: MacOS", "Operating System :: POSIX :: Linux"]
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/neuropathogens/deckrail"
+
+[project.scripts]
+deckrail = "deckrail.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "deckrail.__version__" }
+
+[tool.setuptools.package-data]
+deckrail = ["*.conf"]

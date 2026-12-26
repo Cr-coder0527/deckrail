@@ -1,0 +1,95 @@
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from deckrail import claude, sidebar, terminals, tmux
+
+
+class Text(unittest.TestCase):
+    def test_fit_pads_and_truncates(self):
+        self.assertEqual(sidebar.fit("ab", 4), "ab  ")
+        self.assertEqual(sidebar.fit("abcdef", 4), "abc…")
+
+    def test_fit_counts_wide_characters(self):
+        for text in ("日本語テスト", "日本", "a日b本c"):
+            self.assertEqual(sidebar.width(sidebar.fit(text, 5)), 5)
+
+    def test_fit_drops_control_characters(self):
+        self.assertEqual(sidebar.fit("a\x1b[b\n", 4), "a[b ")
+
+
+class Version(unittest.TestCase):
+    def test_parse(self):
+        for text, want in (("tmux 3.4", (3, 4)), ("tmux 3.8a", (3, 8)), ("tmux next-3.7", (3, 7)), ("tmux master", None)):
+            self.assertEqual(tmux.parse_version(text), want)
+
+
+class Sessions(unittest.TestCase):
+    def test_skips_bad_and_dead_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(d + "/sessions")
+            files = {"ok": json.dumps({"pid": os.getpid(), "name": "x-1", "nameSource": "derived"}),
+                     "broken": "{", "list": "[]", "nopid": "{}", "text": '{"pid": "7"}', "dead": '{"pid": 99999999}'}
+            for name, body in files.items():
+                with open("%s/sessions/%s.json" % (d, name), "w") as f:
+                    f.write(body)
+            procs = mock.Mock(tty=lambda s: "ttys001")
+            with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=d):
+                found = claude.live_sessions(procs)
+        self.assertEqual(list(found), [os.getpid()])
+        self.assertEqual(found[os.getpid()]["name"], "New session")
+
+    def test_reused_pid_is_not_a_session(self):
+        for out, want in (("ttys001 /bin/claude\n", "ttys001"), ("?? claude\n", ""), ("? claude\n", ""),
+                          ("ttys001 vim\n", None), ("", None)):
+            with mock.patch.object(claude, "run", return_value=mock.Mock(stdout=out)):
+                self.assertEqual(claude.Processes().tty({"pid": 1}), want)
+
+
+def window(win, pid, active="0", dead="0", kind="claude", job="", label=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, label])
+
+
+class Rows(unittest.TestCase):
+    def setUp(self):
+        self.deck = sidebar.Deck(None)
+
+    def refresh(self, windows, sessions):
+        found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
+        with mock.patch.object(claude, "live_sessions", return_value=found), \
+             mock.patch.object(tmux, "sessions", return_value=mock.Mock(stdout="\n".join(windows))):
+            self.deck.refresh()
+        return [(r["section"], r["name"]) for r in self.deck.rows]
+
+    def test_groups_in_order(self):
+        rows = self.refresh(
+            [window("@1", 1, kind="shell"), window("@2", 2, active="1"), window("@3", 3, label="mine")],
+            [{"pid": 2, "name": "api"}, {"pid": 3, "name": "web"}, {"pid": 4, "name": "elsewhere"},
+             {"pid": 5, "name": "job", "kind": "background", "sessionId": "abcdefgh-1"},
+             {"pid": 6, "name": "no terminal", "tty": ""}])
+        self.assertEqual(rows, [("Sessions", "api"), ("Sessions", "mine"), ("Shells", "shell"),
+                                ("Background", "job"), ("Other windows", "elsewhere")])
+
+    def test_attached_background_job_is_listed_once(self):
+        rows = self.refresh([window("@1", 9, job="abcdefgh")],
+                            [{"pid": 5, "name": "job", "kind": "background", "sessionId": "abcdefgh-1"}])
+        self.assertEqual(rows, [("Sessions", "job")])
+
+    def test_unread_when_work_finishes_out_of_sight(self):
+        windows = [window("@1", 1, active="1"), window("@2", 2)]
+        for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
+            self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
+            self.assertEqual(self.deck.unread, unread)
+
+
+class Focus(unittest.TestCase):
+    def test_first_terminal_that_answers_wins(self):
+        with mock.patch.object(terminals, "TERMINALS", [lambda t: False, lambda t: t == "/dev/x"]):
+            self.assertTrue(terminals.focus("/dev/x"))
+            self.assertFalse(terminals.focus("/dev/y"))
+
+
+if __name__ == "__main__":
+    unittest.main()
