@@ -2,6 +2,8 @@
 
 Bug reports, fixes and features are welcome. For anything large, open an issue first so we can agree on the approach.
 
+Looking for something to work on? See [Pick a feature](https://github.com/neuropathogens/deckrail/issues?q=is%3Aissue+is%3Aopen+Pick+a+feature).
+
 ## Set up
 
 ```sh
@@ -20,6 +22,7 @@ The end-to-end test uses a temporary home folder, its own tmux sockets and a sta
 |---|---|
 | `cli.py` | commands, starting and stopping |
 | `sidebar.py` | the sidebar: rows, keys, drawing |
+| `settings.py` | saved settings, themes, permission modes |
 | `claude.py` | everything that depends on Claude Code |
 | `terminals.py` | bringing other terminal windows to the front |
 | `tmux.py`, `*.conf` | the two tmux servers |

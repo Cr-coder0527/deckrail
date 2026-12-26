@@ -16,10 +16,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def run(*cmd):
+    # The limit only guards against a hang. A busy machine can need several
+    # seconds just to start tmux, and giving up then would break the launch.
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-    except (subprocess.TimeoutExpired, OSError):
-        return subprocess.CompletedProcess(cmd, 1, "", "")
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 1, "", "%s did not answer" % cmd[0])
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 1, "", str(e))
 
 
 def clean_env():

@@ -5,6 +5,7 @@ import unittest
 from unittest import mock
 
 from deckrail import claude, sidebar, terminals, tmux
+from deckrail.settings import Settings
 
 
 class Text(unittest.TestCase):
@@ -48,13 +49,16 @@ class Sessions(unittest.TestCase):
                 self.assertEqual(claude.Processes().tty({"pid": 1}), want)
 
 
-def window(win, pid, active="0", dead="0", kind="claude", job="", label=""):
-    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, label])
+def window(win, pid, active="0", dead="0", kind="claude", job="", star="", section="", label=""):
+    return sidebar.SEP.join([win, active, str(pid), dead, kind, job, star, section, label])
 
 
 class Rows(unittest.TestCase):
     def setUp(self):
-        self.deck = sidebar.Deck(None)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = d.name + "/config.json"
+        self.deck = sidebar.Deck(None, Settings(self.path))
 
     def refresh(self, windows, sessions):
         found = {s["pid"]: dict({"tty": "ttys001", "kind": "interactive", "entrypoint": "cli"}, **s) for s in sessions}
@@ -82,6 +86,69 @@ class Rows(unittest.TestCase):
         for status, unread in (("idle", set()), ("busy", set()), ("idle", {"@2"}), ("busy", set())):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
+
+
+    def visible(self):
+        return [i.get("header") or i["name"] for i in self.deck.nav]
+
+    def test_stars_and_custom_sections(self):
+        rows = self.refresh([window("@1", 1, label="a"), window("@2", 2, section="Work", label="b"),
+                             window("@3", 3, star="1", section="Work", label="c")], [])
+        self.assertEqual(rows, [("Starred", "c"), ("Work", "b"), ("Sessions", "a")])
+
+    def test_collapsed_section_still_shows_what_needs_you(self):
+        self.deck.toggle("Work")
+        self.refresh([window("@1", 1, active="1", label="a"), window("@2", 2, section="Work", label="b"),
+                      window("@3", 3, section="Work", label="c")], [{"pid": 3, "status": "waiting"}])
+        self.assertEqual(self.visible(), ["Work", "c", "Sessions", "a"])
+        self.deck.toggle("Work")
+        self.deck.arrange()
+        self.assertEqual(self.visible(), ["Work", "b", "c", "Sessions", "a"])
+
+    def test_moving_a_section_is_remembered(self):
+        windows = [window("@1", 1, label="a"), window("@2", 2, section="Work", label="b")]
+        self.refresh(windows, [])
+        self.deck.shift(self.deck.nav[0], 1)
+        self.deck.settings = Settings(self.path)
+        self.refresh(windows, [])
+        self.assertEqual(self.deck.sections, ["Sessions", "Work"])
+
+    def test_new_sections_get_their_usual_place(self):
+        self.assertEqual(sidebar.ordered(["Sessions", "Work", "Starred", "Shells"], ["Shells", "Sessions"]),
+                         ["Starred", "Work", "Shells", "Sessions"])
+
+
+class Preferences(unittest.TestCase):
+    def load(self, text):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path = d.name + "/config.json"
+        with open(self.path, "w") as f:
+            f.write(text)
+        return Settings(self.path)
+
+    def test_bad_values_fall_back(self):
+        s = self.load('{"width": "wide", "permissions": "yolo", "collapsed": [1], "hints": 1, "theme": "gone"}')
+        self.assertEqual((s["width"], s["permissions"], s["collapsed"], s["hints"]), (30, "default", [], True))
+        self.assertEqual(s.theme(), s.themes()["default"])
+
+    def test_broken_file_is_kept(self):
+        s = self.load("{oops")
+        s["width"] = 40
+        with open(self.path + ".broken") as f:
+            self.assertEqual(f.read(), "{oops")
+        self.assertEqual(Settings(self.path)["width"], 40)
+
+    def test_own_theme(self):
+        s = self.load('{"theme": "sea", "themes": {"sea": {"background": 24, "text": 999}}}')
+        self.assertEqual((s.theme()["background"], s.theme()["text"]), (24, 250))
+
+    def test_permissions_only_pass_a_flag_when_chosen(self):
+        s = self.load("{}")
+        with mock.patch.dict(os.environ, DECKRAIL_CLAUDE="/my apps/claude"):
+            self.assertEqual(claude.command(s), "exec '/my apps/claude'")
+            s["permissions"] = "auto"
+            self.assertEqual(claude.command(s, "--resume"), "exec '/my apps/claude' --permission-mode auto --resume")
 
 
 class Focus(unittest.TestCase):

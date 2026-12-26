@@ -7,10 +7,16 @@ import unicodedata
 
 from deckrail import claude, terminals, tmux
 from deckrail.claude import NEEDS_YOU, WORKING
+from deckrail.settings import PERMISSIONS, WIDTHS, Settings
 
 SEP = "|#|"
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-ORDER = ["Sessions", "Shells", "Background", "Other windows"]
+STARRED = "Starred"
+BUILT_IN = ["Sessions", "Shells", "Background", "Other windows"]
+HINTS = ["⌥1-9 switch  ⌥n new", "⌥s sidebar", "↑↓ ⏎ open   e rename", "n new  f folder  r resume",
+         "s shell  x close  q quit", "* star  m section  J/K move", ", settings"]
+SETTINGS = [("title", "Name"), ("theme", "Theme"), ("permissions", "New session permissions"),
+            ("width", "Width"), ("hints", "Key hints")]
 
 
 def width(s):
@@ -27,10 +33,25 @@ def fit(s, n):
     return s + "…" + " " * (n - 1 - width(s))
 
 
+def ordered(sections, saved):
+    """Section names in display order: as the user arranged them, new ones in their usual place."""
+    custom = [s for s in sections if s != STARRED and s not in BUILT_IN]
+    usual = [s for s in [STARRED] + custom + BUILT_IN if s in sections]
+    result = [s for s in saved if s in sections]
+    for i, name in enumerate(usual):
+        if name not in result:
+            before = next((s for s in reversed(usual[:i]) if s in result), None)
+            result.insert(result.index(before) + 1 if before else 0, name)
+    return result
+
+
 class Deck:
-    def __init__(self, scr):
+    def __init__(self, scr, settings=None):
         self.scr = scr
-        self.rows = []          # selectable items, in display order
+        self.settings = settings or Settings()
+        self.editing = None     # row number on the settings screen, or None
+        self.rows = []          # every session, in display order
+        self.nav = []           # what the cursor moves over: section headers and visible rows
         self.hit = {}           # screen y -> item
         self.cursor = None      # key of the highlighted item
         self.focused = False
@@ -39,26 +60,28 @@ class Deck:
         self.procs = claude.Processes()
         self.msg, self.msg_until = "", 0
         self.active = None
+        self.sections = []
         self.top = 0
 
     # ---- data -------------------------------------------------------------
     def refresh(self):
         found = claude.live_sessions(self.procs)
         fmt = SEP.join(["#{window_id}", "#{window_active}", "#{pane_pid}", "#{pane_dead}",
-                        "#{@kind}", "#{@job}", "#{@label}"])
+                        "#{@kind}", "#{@job}", "#{@star}", "#{@section}", "#{@label}"])
         rows, jobs = [], set()
         for line in tmux.sessions("list-windows", "-t", "main", "-F", fmt).stdout.splitlines():
-            p = line.split(SEP, 6)
-            if len(p) != 7:
+            p = line.split(SEP, 8)
+            if len(p) != 9:
                 continue
-            win, active, pid, dead, kind, job, label = p
+            win, active, pid, dead, kind, job, star, section, label = p
             s = found.pop(int(pid), None) if pid.isdigit() else None
             if job:
                 jobs.add(job)
                 s = next((x for x in found.values() if x.get("sessionId", "").startswith(job)), None)
             default = {"shell": "shell", "resume": "Resume a session"}.get(kind, "New session")
             rows.append(dict(
-                key=win, win=win, section="Shells" if kind == "shell" else "Sessions",
+                key=win, win=win, kind=kind, star=star == "1", custom=section,
+                section=STARRED if star == "1" else section or ("Shells" if kind == "shell" else "Sessions"),
                 name=label or (s or {}).get("name") or default,
                 status="exited" if dead == "1" else (s or {}).get("status", ""), active=active == "1"))
         for s in sorted(found.values(), key=lambda s: s.get("startedAt", 0)):
@@ -70,7 +93,8 @@ class Deck:
                     rows.append(dict(row, section="Other windows", tty=s["tty"]))
             elif job not in jobs:
                 rows.append(dict(row, section="Background", job=job))
-        rows.sort(key=lambda r: ORDER.index(r["section"]))
+        self.sections = ordered(list(dict.fromkeys(r["section"] for r in rows)), self.settings["sections"])
+        rows.sort(key=lambda r: self.sections.index(r["section"]))
 
         self.active = next((r["key"] for r in rows if r["active"]), None)
         for r in rows:
@@ -82,8 +106,20 @@ class Deck:
         self.last = {r["key"]: r["status"] for r in rows}
         self.unread &= set(self.last)
         self.rows = rows
-        if self.cursor not in self.last:
-            self.cursor = self.active or (rows[0]["key"] if rows else None)
+        self.arrange()
+
+    def arrange(self):
+        """Work out what is visible. A collapsed section still shows rows that need attention."""
+        self.nav = []
+        for name in self.sections:
+            closed = name in self.settings["collapsed"]
+            self.nav.append(dict(key="section:" + name, header=name, closed=closed))
+            self.nav += [r for r in self.rows if r["section"] == name and (not closed or self.loud(r))]
+        if self.cursor not in [i["key"] for i in self.nav]:
+            self.cursor = self.active or next((i["key"] for i in self.nav if "header" not in i), None)
+
+    def loud(self, r):
+        return r["active"] or r["key"] in self.unread or r["status"] in NEEDS_YOU
 
     # ---- actions ----------------------------------------------------------
     def say(self, text, secs=4):
@@ -109,7 +145,131 @@ class Deck:
         self.to_main()
 
     def new(self, cwd=None):
-        self.open_window("exec " + shlex.quote(claude.executable()), cwd=cwd)
+        self.open_window(claude.command(self.settings), cwd=cwd)
+
+    def option(self, r, name, value):
+        """Set or, with an empty value, clear a tmux option that stays with the session."""
+        tmux.sessions("set", "-w", "-t", r["win"], name, value) if value else \
+            tmux.sessions("set", "-wu", "-t", r["win"], name)
+
+    def star(self, r):
+        self.option(r, "@star", "" if r["star"] else "1")
+
+    def move_to_section(self, r):
+        name = self.ask("Section (blank = none)", r["custom"])
+        if name is None:
+            return
+        name = self.section_name(name)
+        if name == STARRED:
+            return self.option(r, "@star", "1")
+        self.option(r, "@section", "" if name in BUILT_IN else name)
+        self.option(r, "@star", "")
+
+    def section_name(self, typed):
+        """An existing section if the name matches one, ignoring case."""
+        typed = typed.replace(SEP, " ").strip()
+        return next((s for s in [STARRED] + BUILT_IN + self.sections if s.lower() == typed.lower()), typed)
+
+    def rename_section(self, old):
+        if old == STARRED or old in BUILT_IN:
+            return self.say("That section is built in")
+        name = self.ask("Section name", old)
+        if not name or name == old:
+            return
+        name = name.replace(SEP, " ") if name.lower() == old.lower() else self.section_name(name)
+        if name == STARRED or name in BUILT_IN:
+            return self.say("That name is taken")
+        for r in self.rows:
+            if r["win"] and r["custom"] == old:
+                self.option(r, "@section", name)
+        for key in ("sections", "collapsed"):
+            if old in self.settings[key]:
+                self.settings[key] = list(dict.fromkeys(name if s == old else s for s in self.settings[key]))
+
+    def toggle(self, name):
+        closed = self.settings["collapsed"]
+        self.settings["collapsed"] = [s for s in closed if s != name] if name in closed else closed + [name]
+
+    def shift(self, item, step):
+        """Move a section, or a session within its section, up or down."""
+        if "header" in item:
+            names = list(self.sections)
+            i = names.index(item["header"])
+            if 0 <= i + step < len(names):
+                names[i], names[i + step] = names[i + step], names[i]
+                # Sections with no sessions right now keep their saved place at the end.
+                self.settings["sections"] = names + [s for s in self.settings["sections"] if s not in names]
+            return
+        group = [r for r in self.rows if r["section"] == item["section"] and r["win"]]
+        i = next((n for n, r in enumerate(group) if r["key"] == item["key"]), None)
+        if i is None:
+            return self.say("Only sessions opened here")
+        if 0 <= i + step < len(group):
+            tmux.sessions("swap-window", "-d", "-s", item["win"], "-t", group[i + step]["win"])
+            if self.active:
+                tmux.sessions("select-window", "-t", self.active)
+
+    # ---- settings screen --------------------------------------------------
+    def change(self, name, step):
+        if name == "title":
+            title = self.ask("Name", self.settings["title"])
+            if title is not None:
+                self.settings["title"] = title or "deckrail"
+        elif name == "hints":
+            self.settings["hints"] = not self.settings["hints"]
+        else:
+            options = {"theme": list(self.settings.themes()), "permissions": list(PERMISSIONS), "width": WIDTHS}[name]
+            now = self.settings[name]
+            i = options.index(now) if now in options else 0
+            self.settings[name] = options[(i + step) % len(options)]
+            if name == "theme":
+                self.paint()
+            elif name == "width":
+                self.resize()
+
+    def value(self, name):
+        v = self.settings[name]
+        if name == "permissions":
+            return PERMISSIONS[v][1]
+        if name == "hints":
+            return "Shown" if v else "Hidden"
+        return str(v).capitalize() if name == "theme" else str(v)
+
+    def settings_key(self, c):
+        if c in (curses.KEY_DOWN, "j"):
+            self.editing = (self.editing + 1) % len(SETTINGS)
+        elif c in (curses.KEY_UP, "k"):
+            self.editing = (self.editing - 1) % len(SETTINGS)
+        elif c in (curses.KEY_RIGHT, "l", " ", "\n", "\r", curses.KEY_ENTER):
+            self.change(SETTINGS[self.editing][0], 1)
+        elif c in (curses.KEY_LEFT, "h"):
+            self.change(SETTINGS[self.editing][0], -1)
+        elif c in ("\x1b", ",", "q"):
+            self.editing = None
+
+    def draw_settings(self):
+        h, w = self.scr.getmaxyx()
+        self.put(0, 0, fit(" Settings", w - 1), self.c(7) | curses.A_BOLD)
+        y = 2
+        for n, (name, label) in enumerate(SETTINGS):
+            on = n == self.editing
+            self.put(y, 0, fit(" " + label, w - 1), self.c(1))
+            self.put(y + 1, 0, fit(" ‹ %s ›" % self.value(name) if on else "   " + self.value(name), w - 1),
+                     self.c(5) | curses.A_BOLD if on else self.c(6))
+            self.hit[y] = self.hit[y + 1] = {"setting": n}
+            y += 2
+            if name == "permissions" and PERMISSIONS[self.settings[name]][2]:
+                risky = self.settings[name] == "never-ask"
+                self.put(y, 0, fit("   " + PERMISSIONS[self.settings[name]][2], w - 1), self.c(2 if risky else 1))
+                y += 1
+            y += 1
+        self.put(h - 2, 0, fit(" ↑↓ choose  ←→ change", w - 1), self.c(1))
+        self.put(h - 1, 0, fit(" esc done", w - 1), self.c(1))
+
+    def resize(self):
+        width = str(self.settings["width"])
+        tmux.ui("set-hook", "-g", "window-resized", 'resize-pane -t "{left}" -x ' + width)
+        tmux.ui("resize-pane", "-t", "deck:0.0", "-x", width)
 
     def activate(self, r):
         self.cursor = r["key"]
@@ -151,15 +311,34 @@ class Deck:
             self.scr.timeout(250)
 
     def current(self):
-        return next((r for r in self.rows if r["key"] == self.cursor), None)
+        return next((r for r in self.nav if r["key"] == self.cursor), None)
 
     def key(self, c):
-        i = next((n for n, r in enumerate(self.rows) if r["key"] == self.cursor), 0)
+        i = next((n for n, r in enumerate(self.nav) if r["key"] == self.cursor), 0)
         r = self.current()
-        if c in (curses.KEY_DOWN, "j") and self.rows:
-            self.cursor = self.rows[min(i + 1, len(self.rows) - 1)]["key"]
-        elif c in (curses.KEY_UP, "k") and self.rows:
-            self.cursor = self.rows[max(i - 1, 0)]["key"]
+        if self.editing is not None and c != curses.KEY_MOUSE:
+            # Option+1-9 and Option+n arrive here too, and should work from any screen.
+            if not (isinstance(c, str) and c in "123456789n"):
+                return self.settings_key(c)
+            self.editing = None
+        if c in (curses.KEY_DOWN, "j") and self.nav:
+            self.cursor = self.nav[min(i + 1, len(self.nav) - 1)]["key"]
+        elif c in (curses.KEY_UP, "k") and self.nav:
+            self.cursor = self.nav[max(i - 1, 0)]["key"]
+        elif c in ("J", "K") and r:
+            self.shift(r, 1 if c == "J" else -1)
+        elif c == ",":
+            self.editing = 0
+        elif r and "header" in r and c in ("\n", "\r", curses.KEY_ENTER, " "):
+            self.toggle(r["header"])
+        elif r and "header" in r and c == "e":
+            self.rename_section(r["header"])
+        elif r and "header" in r and isinstance(c, str) and c in "x*m":
+            self.say("Choose a session first")
+        elif c in ("*", "m") and r:
+            if not r["win"]:
+                return self.say("Only sessions opened here")
+            self.star(r) if c == "*" else self.move_to_section(r)
         elif c in ("\n", "\r", curses.KEY_ENTER) and r:
             self.activate(r)
         elif isinstance(c, str) and c in "123456789" and int(c) <= len(self.rows):
@@ -172,7 +351,7 @@ class Deck:
                 path = os.path.expanduser(path)
                 self.new(path) if os.path.isdir(path) else self.say("No such folder")
         elif c == "r":
-            self.open_window("exec %s --resume" % shlex.quote(claude.executable()), kind="resume")
+            self.open_window(claude.command(self.settings, "--resume"), kind="resume")
         elif c == "s":
             self.open_window("exec %s -l" % shlex.quote(os.environ.get("SHELL") or "/bin/sh"), kind="shell")
         elif c == "e" and r:
@@ -200,6 +379,11 @@ class Deck:
                 item = self.hit.get(y)
                 if item == "new":
                     self.new()
+                elif item and "setting" in item:
+                    self.editing = item["setting"]
+                    self.change(SETTINGS[self.editing][0], 1)
+                elif item and "header" in item:
+                    self.toggle(item["header"])
                 elif item:
                     self.activate(item)
             elif b & curses.BUTTON4_PRESSED:
@@ -228,7 +412,7 @@ class Deck:
             return "●", self.c(4) | curses.A_BOLD
         if s == "shell":
             return "◌", self.c(3)
-        return ("$" if r["section"] == "Shells" else "○"), self.c(1)
+        return ("$" if r.get("kind") == "shell" else "○"), self.c(1)
 
     def c(self, n):
         return curses.color_pair(n)
@@ -237,20 +421,25 @@ class Deck:
         h, w = self.scr.getmaxyx()
         self.scr.erase()
         self.hit = {}
-        self.put(0, 0, fit(" deckrail", w - 1), curses.A_BOLD)
-        lines, section = [], None
-        for n, r in enumerate(self.rows):
-            if r["section"] != section:
-                section = r["section"]
-                lines += [(None, ""), (None, " " + section)]
-            lines.append((r, n))
-            if section == "Sessions" and (n + 1 == len(self.rows) or self.rows[n + 1]["section"] != section):
-                lines.append(("new", " + New session"))
-        if not any(r["section"] == "Sessions" for r in self.rows):
-            lines.append(("new", " + New session"))
-        help_rows = ["⌥1-9 switch  ⌥n new", "⌥s sidebar", "↑↓ ⏎ open   e rename",
-                     "n new  f folder  r resume", "s shell  x close  q quit"]
-        help_rows = help_rows if h > 20 else []
+        if self.editing is not None:
+            self.draw_settings()
+            return self.scr.refresh()
+        self.put(0, 0, fit(" " + self.settings["title"], w - 1), self.c(7) | curses.A_BOLD)
+        mode = self.settings["permissions"]
+        new = "new", " + New session" + ("" if mode == "default" else " (%s)" % mode)
+        number = {r["key"]: n for n, r in enumerate(self.rows)}
+        lines = []
+        for n, r in enumerate(self.nav):
+            if "header" in r:
+                lines += [(None, ""), (r, None)]
+            else:
+                lines.append((r, number[r["key"]]))
+            last = n + 1 == len(self.nav) or "header" in self.nav[n + 1]
+            if last and (r.get("header") or r.get("section")) == "Sessions":
+                lines.append(new)
+        if new not in lines:
+            lines += [(None, ""), new]
+        help_rows = HINTS if h > 24 and self.settings["hints"] else []
         room = max(1, h - 2 - len(help_rows) - 1)
         self.top = max(0, min(self.top, len(lines) - room))
         for y, (item, val) in enumerate(lines[self.top:self.top + room], 1):
@@ -261,9 +450,13 @@ class Deck:
             if item == "new":
                 self.put(y, 0, fit(val, w - 1), self.c(1))
                 continue
+            if "header" in item:
+                on = self.focused and item["key"] == self.cursor
+                self.put(y, 0, fit(" %s %s" % ("▸" if item["closed"] else "▾", item["header"]), w - 1),
+                         curses.A_REVERSE if on else self.c(1))
+                continue
             sym, sa = self.badge(item)
-            loud = item["active"] or item["key"] in self.unread or item["status"] in NEEDS_YOU
-            attr = curses.A_BOLD if loud else self.c(6)
+            attr = self.c(7) | curses.A_BOLD if self.loud(item) else self.c(6)
             if item["active"]:
                 attr, sa = self.c(5) | curses.A_BOLD, self.c(5) | curses.A_BOLD
             if self.focused and item["key"] == self.cursor:
@@ -279,14 +472,25 @@ class Deck:
             self.put(base + n, 0, fit(" " + t, w - 1), self.c(1))
         self.scr.refresh()
 
+    def paint(self):
+        t = self.settings.theme()
+        if curses.COLORS < 256:  # only the terminal's own eight colors
+            t = dict(t, background=-1, text=-1, strong=-1, muted=-1, selected_background=-1, selected_text=-1,
+                     working=3, alert=1, done=2)
+        back = t["background"]
+        for n, name in enumerate(["muted", "alert", "working", "done", None, "text", "strong"], 1):
+            if name:
+                curses.init_pair(n, t[name], back)
+        curses.init_pair(5, t["selected_text"], t["selected_background"])
+        self.scr.bkgd(" ", self.c(6) if back != -1 else 0)
+
     def loop(self):
         curses.curs_set(0)
         curses.use_default_colors()
-        many = curses.COLORS >= 256
-        for n, fg, bg in [(1, 243 if many else -1, -1), (2, curses.COLOR_RED, -1),
-                          (3, curses.COLOR_YELLOW, -1), (4, curses.COLOR_GREEN, -1),
-                          (5, 255 if many else -1, 238 if many else -1), (6, 250 if many else -1, -1)]:
-            curses.init_pair(n, fg, bg)
+        self.paint()
+        self.resize()
+        if self.settings.warning:
+            self.say(self.settings.warning, 10)
         curses.mousemask(curses.ALL_MOUSE_EVENTS)
         curses.mouseinterval(0)
         self.scr.keypad(True)

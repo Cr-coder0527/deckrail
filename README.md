@@ -47,9 +47,40 @@ In the sidebar:
 | `r` | resume an earlier session |
 | `s` | open a shell |
 | `e` / `x` | rename / close |
+| `*` | star, which moves it to the top |
+| `m` | move to a section you name |
+| `J` `K` | move the session or section down / up |
+| `Enter` on a section | collapse or expand it |
+| `,` | settings |
 | `q` | quit; sessions keep running |
 
-You can also click a row. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+You can also click a row, section or setting. On macOS, `⌥` has to act as Meta: in Terminal, turn on Settings > Profiles > Keyboard > "Use Option as Meta key". In iTerm2, set the Option key to "Esc+".
+
+## Make it yours
+
+Press `,` to change the name at the top, theme, width, key hints and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+
+**New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
+
+| Setting | What happens |
+|---|---|
+| Claude's default | whatever your Claude Code settings say |
+| Accept edits | file edits don't ask |
+| Auto | Claude Code approves safe steps itself and stops risky ones |
+| Never ask | every permission check is skipped. Claude can run any command, including destructive ones |
+
+Settings are saved in `~/.config/deckrail/config.json`. You can add your own themes there, using [256-color numbers](https://en.wikipedia.org/wiki/ANSI_escape_code#8-bit) (`-1` keeps your terminal's color), then run `deckrail reload`:
+
+```json
+{
+  "theme": "sea",
+  "themes": {
+    "sea": {"background": 24, "text": 153, "strong": 231, "muted": 110,
+            "selected_background": 31, "selected_text": 231,
+            "working": 221, "alert": 210, "done": 114}
+  }
+}
+```
 
 ## Commands
 

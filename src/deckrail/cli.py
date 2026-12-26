@@ -9,8 +9,7 @@ import time
 import traceback
 
 from deckrail import __version__, claude, tmux
-
-SIDEBAR_WIDTH = "30"
+from deckrail.settings import Settings
 
 
 def pane(name):
@@ -41,7 +40,7 @@ def start():
                       "-y", str(size.lines), pane("_sidebar")],
                      ["set", "-t", "deck", "@cwd", cwd],
                      ["split-window", "-h", "-t", "deck:0.0", "-c", cwd, pane("_main")],
-                     ["resize-pane", "-t", "deck:0.0", "-x", SIDEBAR_WIDTH]):
+                     ["resize-pane", "-t", "deck:0.0", "-x", str(Settings()["width"])]):
             r = tmux.ui(*args)
             if r.returncode:
                 tmux.ui("kill-server")
@@ -57,7 +56,7 @@ def main_pane():
     while True:
         if tmux.sessions("has-session", "-t", "main").returncode:
             r = tmux.sessions("new-session", "-d", "-s", "main", "-c", os.getcwd(),
-                              "exec " + shlex.quote(claude.executable()))
+                              claude.command(Settings()))
             if r.returncode:
                 print("Could not start a session: " + r.stderr.strip())
                 time.sleep(3)

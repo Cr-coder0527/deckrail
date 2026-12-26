@@ -8,5 +8,6 @@ write() {
     "$$" "$$" "$$" "$(basename "$PWD")" "$1" > "$dir/$$.tmp" && mv "$dir/$$.tmp" "$dir/$$.json"
 }
 write idle
+echo "args=[$*]"
 echo "token=[$CLAUDE_CODE_MESSAGING_TOKEN]"
 while read -r status; do write "$status"; done

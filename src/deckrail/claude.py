@@ -7,6 +7,7 @@ unreadable files are skipped.
 import glob
 import json
 import os
+import shlex
 import shutil
 
 from deckrail.tmux import run
@@ -27,6 +28,11 @@ IDENTITY_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID
 def executable():
     return (os.environ.get("DECKRAIL_CLAUDE") or shutil.which("claude")
             or os.path.expanduser("~/.local/bin/claude"))
+
+
+def command(settings, *args):
+    """The shell command that starts a session."""
+    return "exec " + " ".join(shlex.quote(a) for a in [executable(), *settings.claude_args(), *args])
 
 
 def config_dir():

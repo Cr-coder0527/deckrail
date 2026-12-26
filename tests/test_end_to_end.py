@@ -29,6 +29,7 @@ class Driver:
         self.open()
 
     def open(self):
+        self.output = b""
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 110, 0, 0))
         self.proc = subprocess.Popen([sys.executable, MAIN], stdin=slave, stdout=slave, stderr=slave,
@@ -36,11 +37,11 @@ class Driver:
         os.close(slave)
         threading.Thread(target=self.drain, args=(self.master,), daemon=True).start()
 
-    @staticmethod
-    def drain(fd):
+    def drain(self, fd):
         try:
             while True:
-                if b"\x1b[c" in os.read(fd, 65536):
+                self.output = os.read(fd, 65536)
+                if b"\x1b[c" in self.output:
                     os.write(fd, b"\x1b[?1;2c")  # answer tmux's "what terminal are you?"
         except OSError:
             pass
@@ -60,14 +61,15 @@ class Driver:
                               capture_output=True, text=True, timeout=20)
 
     def wait(self, check, what):
-        end = time.time() + 15
+        end = time.time() + 40  # generous, for busy machines
         while time.time() < end:
             if check():
                 return
             time.sleep(0.1)
         log = os.path.join(self.home, ".local/state/deckrail/sidebar.log")
         extra = open(log).read() if os.path.exists(log) else ""
-        raise AssertionError("timed out waiting for %s\n%s\n%s" % (what, self.sidebar(), extra))
+        raise AssertionError("timed out waiting for %s\nexit code: %s\nlast output: %r\n%s\n%s" % (
+            what, self.proc.poll(), self.output[-300:], self.sidebar(), extra))
 
     def close(self):
         self.tmux("ui", "kill-server")
@@ -119,6 +121,51 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(d.tmux("s", "list-windows", "-t", "main").splitlines()), 3)
         self.assertEqual(d.cli("stop", "--yes").returncode, 0)
         self.assertEqual(d.tmux("s", "list-windows", "-t", "main"), "")
+
+    def focus_sidebar(self):
+        self.d.type("\x1bs")
+        self.d.wait(lambda: self.d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_active}").strip() == "1", "focus")
+
+    def test_making_it_yours(self):
+        d = self.d
+        d.wait(lambda: "○ api" in d.sidebar(), "the first session")
+        self.assertIn("args=[]", d.tmux("s", "capture-pane", "-p", "-t", "main"))
+
+        self.focus_sidebar()
+        d.type(",")
+        d.wait(lambda: "Settings" in d.sidebar(), "the settings screen")
+        d.type("jll")                        # theme: default -> aubergine -> midnight
+        d.wait(lambda: "Midnight" in d.sidebar(), "a new theme")
+        d.type("jll")                        # permissions: default -> edits -> auto
+        d.wait(lambda: "‹ Auto ›" in d.sidebar(), "auto permissions")
+        d.type("jl")                         # width: 30 -> 32
+        d.wait(lambda: d.tmux("ui", "display", "-p", "-t", "deck:0.0", "#{pane_width}").strip() == "32", "the width")
+        d.type(",")
+        d.wait(lambda: "+ New session (auto)" in d.sidebar(), "the session list")
+        self.assertIn("48;5;17", d.sidebar("-e"))
+
+        d.type("n")
+        d.wait(lambda: d.sidebar().count("○ api") == 2, "a second session")
+        self.assertIn("args=[--permission-mode auto]", d.tmux("s", "capture-pane", "-p", "-t", "main"))
+
+        def windows():
+            return d.tmux("s", "list-windows", "-t", "main", "-F", "#{window_id}#{?window_active,*,}").split()
+
+        first, second = windows()
+        self.focus_sidebar()
+        d.type("K")
+        d.wait(lambda: windows() == [second, first], "the new order")   # and the same one stays open
+
+        d.type("mWork\n")
+        d.wait(lambda: "▾ Work" in d.sidebar(), "a custom section")
+        d.type("*")
+        d.wait(lambda: "▾ Starred" in d.sidebar() and "Work" not in d.sidebar(), "a star")
+        d.type("*")
+        d.wait(lambda: "▾ Work" in d.sidebar() and "Starred" not in d.sidebar(), "no star")
+        d.type("k\n")
+        d.wait(lambda: "▸ Work" in d.sidebar(), "a collapsed section")
+        d.type("eHome\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7fPlay\n")
+        d.wait(lambda: "▸ Play" in d.sidebar(), "a renamed section")
 
 
 if __name__ == "__main__":
