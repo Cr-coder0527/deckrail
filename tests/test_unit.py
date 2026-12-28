@@ -158,6 +158,48 @@ class Rows(unittest.TestCase):
             self.refresh(windows, [{"pid": 1, "status": status}, {"pid": 2, "status": status}])
             self.assertEqual(self.deck.unread, unread)
 
+    def test_git_branch_is_optional_and_cached_by_working_directory(self):
+        self.deck.settings["branch"] = True
+        session = [{"pid": 1, "cwd": "/project"}]
+        with mock.patch.object(sidebar.subprocess, "run", return_value=mock.Mock(stdout="main\n")) as git:
+            self.refresh([window("@1", 1, active="1")], session)
+            self.assertEqual(self.deck.rows[0]["branch"], "main")
+
+            self.refresh([window("@1", 1, active="1")], session)
+            self.assertEqual(git.call_count, 1)
+
+    def test_clicking_git_branch_activates_its_session(self):
+        writes = []
+
+        class Screen:
+            def getmaxyx(self):
+                return 30, 80
+
+            def erase(self):
+                pass
+
+            def addstr(self, y, x, text, attr):
+                writes.append((y, text))
+
+            def refresh(self):
+                pass
+
+        self.deck.scr = Screen()
+        self.deck.settings["branch"] = True
+        with mock.patch.object(sidebar.subprocess, "run", return_value=mock.Mock(stdout="main\n")):
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": "/project"}])
+        with mock.patch.object(sidebar.curses, "color_pair", return_value=0):
+            self.deck.draw()
+        row = self.deck.rows[0]
+        branch_y = next(y for y, text in writes if text.startswith("  main"))
+
+        with mock.patch.object(sidebar.curses, "getmouse", return_value=(0, 0, branch_y, 0,
+                                                                           sidebar.curses.BUTTON1_CLICKED)), \
+             mock.patch.object(self.deck, "activate") as activate:
+            self.deck.key(sidebar.curses.KEY_MOUSE)
+
+        activate.assert_called_once_with(row)
+
     def test_mark_unread_stays_until_session_is_opened(self):
         windows = [window("@1", 1, active="1"), window("@2", 2)]
         self.refresh(windows, [{"pid": 1}, {"pid": 2}])
@@ -202,6 +244,14 @@ class Rows(unittest.TestCase):
     def test_new_sections_get_their_usual_place(self):
         self.assertEqual(sidebar.ordered(["Sessions", "Work", "Starred", "Shells"], ["Shells", "Sessions"]),
                          ["Starred", "Work", "Shells", "Sessions"])
+
+    def test_git_branch_setting_is_off_by_default_and_can_be_enabled(self):
+        self.assertFalse(self.deck.settings["branch"])
+        with mock.patch.object(sidebar.subprocess, "run") as git:
+            self.refresh([window("@1", 1, active="1")], [{"pid": 1, "cwd": "/project"}])
+            git.assert_not_called()
+        self.deck.change("branch", 1)
+        self.assertTrue(self.deck.settings["branch"])
 
 
 class Preferences(unittest.TestCase):

@@ -52,7 +52,7 @@ In the sidebar:
 | `m` | move to a section you name |
 | `J` `K` | move the session or section down / up |
 | `Enter` on a section | collapse or expand it |
-| `,` | settings |
+| `,` | settings (including Git branch display) |
 | `?` | show all keys even with hints hidden. Scroll with `↑` / `↓` and press `Esc` to return |
 | `q` | quit; sessions keep running |
 
@@ -60,7 +60,7 @@ You can also click a row, section or setting. On macOS, `⌥` has to act as Meta
 
 ## Make it yours
 
-Press `,` to change the name at the top, theme, width, key hints and the permissions new sessions start with. Collapsed sections still show sessions that need you.
+Press `,` to change the name at the top, theme, width, key hints, Git branch display, and the permissions new sessions start with. Collapsed sections still show sessions that need you.
 
 **New session permissions** sets Claude Code's permission mode for sessions you start or resume from deckrail:
 
